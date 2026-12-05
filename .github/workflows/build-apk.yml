@@ -8,6 +8,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -39,18 +42,18 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug
 
-      - name: Rename APK for easy Pixel download
+      - name: Rename APK for easy Android download
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk LiveTranslate-pixel-arm64-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk LiveTranslate-arm64-debug.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: LiveTranslate-APK
-          path: LiveTranslate-pixel-arm64-debug.apk
+          path: LiveTranslate-arm64-debug.apk
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: LiveTranslate-pixel-arm64-debug.apk
+          files: LiveTranslate-arm64-debug.apk
