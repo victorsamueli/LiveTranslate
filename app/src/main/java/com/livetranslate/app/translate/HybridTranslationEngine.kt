@@ -3,7 +3,8 @@ package com.livetranslate.app.translate
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Coordinates offline ML Kit translation and optional Gemini API translation:
+ * Coordinates offline ML Kit translation and optional Gemini API translation across
+ * Tamil, Malayalam, Telugu, Kannada, and Hindi:
  * - Live drafts always use offline ML Kit for zero-quota, ultra-low-latency updates.
  * - Committed sentences use Gemini when Hybrid/Online is active and configured,
  *   automatically falling back to ML Kit if offline or rate-limited (HTTP 429).
@@ -14,16 +15,20 @@ class HybridTranslationEngine(
 ) {
     private val geminiCooldownUntilMs = AtomicLong(0L)
 
-    suspend fun isOfflineModelReady(): Boolean = mlKitTranslator.isModelDownloaded()
+    suspend fun isOfflineModelReady(language: TargetLanguage): Boolean =
+        mlKitTranslator.isModelDownloaded(language)
 
-    suspend fun ensureOfflineModelReady() {
-        mlKitTranslator.ensureModelDownloaded()
+    suspend fun ensureOfflineModelReady(language: TargetLanguage) {
+        mlKitTranslator.ensureModelDownloaded(language)
     }
 
-    suspend fun translateDraft(englishText: String): TranslationResult {
-        val tamil = runCatching { mlKitTranslator.translate(englishText) }
+    suspend fun translateDraft(englishText: String, language: TargetLanguage): TranslationResult {
+        if (!language.supportsOfflineMlKit) {
+            return TranslationResult("", "Gemini on pause")
+        }
+        val translated = runCatching { mlKitTranslator.translate(englishText, language) }
             .getOrElse { return TranslationResult("", "ML Kit (loading)", warning = it.message) }
-        return TranslationResult(tamilText = tamil, providerTag = "ML Kit")
+        return TranslationResult(translatedText = translated, providerTag = "ML Kit")
     }
 
     suspend fun translateFinal(
@@ -32,41 +37,41 @@ class HybridTranslationEngine(
         previousContext: String
     ): TranslationResult {
         val mode = settings.translationMode
+        val language = settings.targetLanguage
         val now = System.currentTimeMillis()
         val canTryGemini = mode != TranslationMode.OFFLINE_ONLY &&
             settings.geminiApiKey.isNotBlank() &&
             now >= geminiCooldownUntilMs.get()
 
         if (canTryGemini) {
-            when (val res = geminiTranslator.translateToTamil(
+            when (val res = geminiTranslator.translate(
                 englishText = englishText,
+                targetLanguage = language,
                 apiKey = settings.geminiApiKey,
                 model = settings.geminiModel,
                 previousContext = previousContext
             )) {
                 is GeminiResult.Success -> {
                     return TranslationResult(
-                        tamilText = res.tamilText,
+                        translatedText = res.translatedText,
                         providerTag = "Gemini"
                     )
                 }
                 is GeminiResult.Failure -> {
                     if (res.isRateLimit) {
-                        // Brief 30s cooldown to avoid hammering the free-tier RPM cap.
                         geminiCooldownUntilMs.set(now + 30_000L)
                     }
-                    if (mode == TranslationMode.ONLINE_ONLY) {
+                    if (mode == TranslationMode.ONLINE_ONLY || !language.supportsOfflineMlKit) {
                         return TranslationResult(
-                            tamilText = "[Online error: ${res.reason}]",
+                            translatedText = "[Online error: ${res.reason}]",
                             providerTag = "Gemini Error",
                             warning = res.reason
                         )
                     }
-                    // Hybrid mode: seamless fallback to offline ML Kit.
-                    val fallback = runCatching { mlKitTranslator.translate(englishText) }
-                        .getOrDefault("[Offline model missing]")
+                    val fallback = runCatching { mlKitTranslator.translate(englishText, language) }
+                        .getOrDefault("[Download ${language.englishName} offline pack in Settings]")
                     return TranslationResult(
-                        tamilText = fallback,
+                        translatedText = fallback,
                         providerTag = "ML Kit (Fallback)",
                         fellBackToOffline = true,
                         warning = res.reason
@@ -77,21 +82,29 @@ class HybridTranslationEngine(
 
         if (mode == TranslationMode.ONLINE_ONLY && settings.geminiApiKey.isBlank()) {
             return TranslationResult(
-                tamilText = "[Add Gemini API key in Settings or switch to Offline/Hybrid]",
+                translatedText = "[Add Gemini API key in Settings or switch to Offline/Hybrid]",
                 providerTag = "No API Key",
                 warning = "Missing Gemini API key"
             )
         }
 
-        val offline = runCatching { mlKitTranslator.translate(englishText) }
+        if (!language.supportsOfflineMlKit) {
+            return TranslationResult(
+                translatedText = "[${language.englishName} live translate requires Hybrid/Online + Gemini key in Settings]",
+                providerTag = "Online Needed",
+                warning = "ML Kit does not bundle ${language.englishName}"
+            )
+        }
+
+        val offline = runCatching { mlKitTranslator.translate(englishText, language) }
             .getOrElse {
                 return TranslationResult(
-                    tamilText = "[Download Tamil offline pack in Settings]",
+                    translatedText = "[Download ${language.englishName} offline pack in Settings]",
                     providerTag = "ML Kit Missing",
                     warning = it.message
                 )
             }
-        return TranslationResult(tamilText = offline, providerTag = "ML Kit")
+        return TranslationResult(translatedText = offline, providerTag = "ML Kit")
     }
 
     fun close() {

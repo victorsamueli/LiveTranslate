@@ -9,13 +9,14 @@ enum class TranslationMode(val label: String) {
 data class TranscriptLine(
     val id: Long,
     val englishText: String,
-    val tamilText: String,
+    val translatedText: String,
     val isFinal: Boolean,
-    val providerTag: String
+    val providerTag: String,
+    val targetLanguage: TargetLanguage = TargetLanguage.TAMIL
 )
 
 data class TranslationResult(
-    val tamilText: String,
+    val translatedText: String,
     val providerTag: String,
     val fellBackToOffline: Boolean = false,
     val warning: String? = null

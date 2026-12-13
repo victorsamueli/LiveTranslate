@@ -11,12 +11,13 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 sealed interface GeminiResult {
-    data class Success(val tamilText: String) : GeminiResult
+    data class Success(val translatedText: String) : GeminiResult
     data class Failure(val reason: String, val isRateLimit: Boolean = false) : GeminiResult
 }
 
 /**
- * Online natural-Tamil translator using Google AI Studio's Gemini generateContent REST endpoint.
+ * Online natural-speech translator using Google AI Studio's Gemini generateContent REST endpoint
+ * for Tamil, Malayalam, Telugu, Kannada, and Hindi.
  */
 class GeminiTranslator(
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -25,8 +26,9 @@ class GeminiTranslator(
         .build()
 ) {
 
-    suspend fun translateToTamil(
+    suspend fun translate(
         englishText: String,
+        targetLanguage: TargetLanguage,
         apiKey: String,
         model: String,
         previousContext: String = ""
@@ -39,9 +41,10 @@ class GeminiTranslator(
 
         val prompt = buildString {
             append(
-                "You are a live English-to-Tamil interpreter assistant. " +
-                    "Translate the English speech into clear, natural spoken Tamil suitable for reading aloud immediately. " +
-                    "Output ONLY the Tamil translation—no quotes, no English, no explanations."
+                "You are a live English-to-${targetLanguage.englishName} interpreter assistant. " +
+                    "Translate the English speech into clear, natural spoken ${targetLanguage.englishName} (${targetLanguage.nativeName}) " +
+                    "suitable for reading aloud immediately. " +
+                    "Output ONLY the ${targetLanguage.englishName} translation—no quotes, no English, no explanations."
             )
             if (previousContext.isNotBlank()) {
                 append("\nPrevious context (do not repeat, use only for pronoun/topic continuity): ")

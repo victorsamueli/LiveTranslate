@@ -11,34 +11,54 @@ import com.livetranslate.app.audio.AudioCaptureBus
 import com.livetranslate.app.audio.AudioCaptureService
 import com.livetranslate.app.audio.AudioInputPreference
 import com.livetranslate.app.audio.AudioInputStatus
+import com.livetranslate.app.bible.BibleReference
+import com.livetranslate.app.bible.BibleRepository
+import com.livetranslate.app.songs.SongEntry
+import com.livetranslate.app.songs.SongsRepository
 import com.livetranslate.app.translate.AppPreferences
 import com.livetranslate.app.translate.HybridTranslationEngine
+import com.livetranslate.app.translate.TargetLanguage
 import com.livetranslate.app.translate.TranscriptLine
 import com.livetranslate.app.translate.TranscriptStabilizer
 import com.livetranslate.app.translate.TranslationMode
 import com.livetranslate.app.translate.UserSettings
+import com.livetranslate.app.ui.theme.AccentColorOption
+import com.livetranslate.app.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
+enum class AppTab(val label: String) {
+    SONGS("Songs"),
+    TRANSCRIPT("Transcript"),
+    LIVE_TRANSLATE("Live Translate")
+}
+
 data class MainUiState(
+    val selectedTab: AppTab = AppTab.LIVE_TRANSLATE,
     val asrModelState: ModelDownloadState = ModelDownloadState.NotDownloaded,
-    val isMlKitReady: Boolean = false,
+    val isMlKitReadyForLang: Boolean = false,
+    val isBibleReadyForLang: Boolean = false,
+    val isEnglishBibleReady: Boolean = false,
     val isDownloadingModels: Boolean = false,
+    val isDownloadingBible: Boolean = false,
     val modelStatusMessage: String? = null,
     val committedLines: List<TranscriptLine> = emptyList(),
     val liveDraft: TranscriptLine? = null,
     val freezeScroll: Boolean = false,
-    val bannerMessage: String? = null
+    val bannerMessage: String? = null,
+    val bibleSheetState: BibleSheetState = BibleSheetState.Hidden,
+    val songSearchQuery: String = "",
+    val songs: List<SongEntry> = emptyList(),
+    val isSyncingSongs: Boolean = false
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -47,6 +67,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = AppPreferences(appContext)
     private val modelDownloader = ModelDownloader(appContext)
     private val translationEngine = HybridTranslationEngine()
+    private val bibleRepository = BibleRepository(appContext, translationEngine)
+    private val songsRepository = SongsRepository(appContext)
     private val stabilizer = TranscriptStabilizer()
     private val nextLineId = AtomicLong(1L)
 
@@ -68,41 +90,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var draftTranslationJob: Job? = null
 
     init {
-        checkExistingModels()
+        initializeAppState()
         observeAudioChunks()
     }
 
-    private fun checkExistingModels() {
+    private fun initializeAppState() {
         viewModelScope.launch(Dispatchers.IO) {
+            songsRepository.ensureSeeded()
+            val songs = songsRepository.search("")
             val readyAsr = modelDownloader.getReadyFilesOrNull()
-            val mlKitReady = translationEngine.isOfflineModelReady()
+            val lang = settings.value.targetLanguage
+            val mlKitReady = translationEngine.isOfflineModelReady(lang)
+            val bibleReady = bibleRepository.isLanguageInstalled(lang)
+            val enBibleReady = bibleRepository.isEnglishInstalled()
 
             if (readyAsr != null) {
                 initAsrEngine(readyAsr)
-                _uiState.update {
-                    it.copy(
-                        asrModelState = ModelDownloadState.Ready(readyAsr),
-                        isMlKitReady = mlKitReady
-                    )
-                }
-            } else {
-                _uiState.update {
-                    it.copy(
-                        asrModelState = ModelDownloadState.NotDownloaded,
-                        isMlKitReady = mlKitReady
-                    )
-                }
+            }
+
+            _uiState.update {
+                it.copy(
+                    asrModelState = if (readyAsr != null) {
+                        ModelDownloadState.Ready(readyAsr)
+                    } else {
+                        ModelDownloadState.NotDownloaded
+                    },
+                    isMlKitReadyForLang = mlKitReady,
+                    isBibleReadyForLang = bibleReady,
+                    isEnglishBibleReady = enBibleReady,
+                    songs = songs
+                )
             }
         }
     }
 
+    private fun refreshPackStatusesFor(language: TargetLanguage) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val mlKitReady = translationEngine.isOfflineModelReady(language)
+            val bibleReady = bibleRepository.isLanguageInstalled(language)
+            val enBibleReady = bibleRepository.isEnglishInstalled()
+            _uiState.update {
+                it.copy(
+                    isMlKitReadyForLang = mlKitReady,
+                    isBibleReadyForLang = bibleReady,
+                    isEnglishBibleReady = enBibleReady
+                )
+            }
+        }
+    }
+
+    fun selectTab(tab: AppTab) {
+        if (tab == AppTab.SONGS && isCapturing.value) {
+            // Auto-pause live microphone/USB-C listening when switching to Songs tab
+            stopListening()
+        }
+        _uiState.update { it.copy(selectedTab = tab) }
+    }
+
     fun downloadOfflineModels() {
         if (_uiState.value.isDownloadingModels) return
+        val lang = settings.value.targetLanguage
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isDownloadingModels = true,
-                    modelStatusMessage = "Preparing offline model download...",
+                    modelStatusMessage = "Preparing offline download...",
                     bannerMessage = null
                 )
             }
@@ -112,19 +164,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 initAsrEngine(asrFiles)
 
-                _uiState.update {
-                    it.copy(modelStatusMessage = "Downloading ML Kit Tamil model (~30 MB)...")
-                }
-                withContext(Dispatchers.IO) {
-                    translationEngine.ensureOfflineModelReady()
+                if (lang.supportsOfflineMlKit) {
+                    _uiState.update {
+                        it.copy(modelStatusMessage = "Downloading ML Kit ${lang.englishName} model (~30 MB)...")
+                    }
+                    withContext(Dispatchers.IO) {
+                        translationEngine.ensureOfflineModelReady(lang)
+                    }
                 }
                 _uiState.update {
                     it.copy(
                         asrModelState = ModelDownloadState.Ready(asrFiles),
-                        isMlKitReady = true,
+                        isMlKitReadyForLang = lang.supportsOfflineMlKit,
                         isDownloadingModels = false,
                         modelStatusMessage = null,
-                        bannerMessage = "Offline English + Tamil models are ready."
+                        bannerMessage = if (lang.supportsOfflineMlKit) {
+                            "Offline English ASR + ${lang.englishName} translator are ready."
+                        } else {
+                            "Offline English ASR is ready. (${lang.englishName} uses Gemini online for live translate.)"
+                        }
                     )
                 }
             } catch (t: Throwable) {
@@ -132,8 +190,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isDownloadingModels = false,
                         modelStatusMessage = null,
-                        asrModelState = ModelDownloadState.Error(t.message ?: "Download failed"),
+                        asrModelState = if (modelDownloader.getReadyFilesOrNull() != null) {
+                            ModelDownloadState.Ready(modelDownloader.getReadyFilesOrNull()!!)
+                        } else {
+                            ModelDownloadState.Error(t.message ?: "Download failed")
+                        },
                         bannerMessage = "Model download failed: ${t.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadBiblePackForActiveLanguage() {
+        if (_uiState.value.isDownloadingBible) return
+        val lang = settings.value.targetLanguage
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isDownloadingBible = true, bannerMessage = "Downloading ${lang.englishName} Bible pack...")
+            }
+            try {
+                if (!bibleRepository.isEnglishInstalled()) {
+                    bibleRepository.downloadLanguagePack(
+                        langCode = BibleRepository.EN_CODE,
+                        jsonFilename = BibleRepository.EN_JSON_FILE
+                    ) { status ->
+                        _uiState.update { it.copy(bannerMessage = status) }
+                    }
+                }
+                bibleRepository.downloadLanguagePack(
+                    langCode = lang.code,
+                    jsonFilename = lang.bibleJsonFile
+                ) { status ->
+                    _uiState.update { it.copy(bannerMessage = status) }
+                }
+                _uiState.update {
+                    it.copy(
+                        isDownloadingBible = false,
+                        isBibleReadyForLang = true,
+                        isEnglishBibleReady = true,
+                        bannerMessage = "${lang.englishName} & English offline Bibles installed."
+                    )
+                }
+                // Refresh currently open Bible sheet if visible
+                val currentSheet = _uiState.value.bibleSheetState
+                val openRef = when (currentSheet) {
+                    is BibleSheetState.Loaded -> currentSheet.result.reference
+                    is BibleSheetState.Error -> currentSheet.reference
+                    else -> null
+                }
+                if (openRef != null) {
+                    openBibleReference(openRef)
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isDownloadingBible = false,
+                        bannerMessage = "Bible download failed: ${t.message}"
                     )
                 }
             }
@@ -162,15 +275,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     nowMs = System.currentTimeMillis()
                 )
 
+                val currentTab = _uiState.value.selectedTab
+                val shouldTranslate = currentTab == AppTab.LIVE_TRANSLATE
+                val lang = settings.value.targetLanguage
+
                 val committed = decision.commitEnglish
                 if (!committed.isNullOrBlank()) {
                     val lineId = nextLineId.getAndIncrement()
                     val placeholder = TranscriptLine(
                         id = lineId,
                         englishText = committed,
-                        tamilText = "…",
+                        translatedText = if (shouldTranslate) "…" else "",
                         isFinal = true,
-                        providerTag = "..."
+                        providerTag = if (shouldTranslate) "..." else "EN",
+                        targetLanguage = lang
                     )
                     _uiState.update { state ->
                         state.copy(
@@ -178,39 +296,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             liveDraft = null
                         )
                     }
-                    translateCommittedLine(lineId, committed)
+                    if (shouldTranslate) {
+                        translateCommittedLine(lineId, committed)
+                    }
                 } else if (decision.liveDraftEnglish.isNotBlank()) {
                     val existingDraft = _uiState.value.liveDraft
-                    val draftTamil = existingDraft?.tamilText ?: ""
+                    val draftTranslated = if (shouldTranslate) existingDraft?.translatedText.orEmpty() else ""
                     _uiState.update {
                         it.copy(
                             liveDraft = TranscriptLine(
                                 id = -1L,
                                 englishText = decision.liveDraftEnglish,
-                                tamilText = draftTamil,
+                                translatedText = draftTranslated,
                                 isFinal = false,
-                                providerTag = "Live"
+                                providerTag = if (shouldTranslate) "Live" else "EN",
+                                targetLanguage = lang
                             )
                         )
                     }
-                    if (decision.shouldTranslateDraft) {
-                        translateLiveDraft(decision.liveDraftEnglish)
+                    if (shouldTranslate && decision.shouldTranslateDraft) {
+                        translateLiveDraft(decision.liveDraftEnglish, lang)
                     }
                 }
             }
         }
     }
 
-    private fun translateLiveDraft(englishDraft: String) {
+    private fun translateLiveDraft(englishDraft: String, language: TargetLanguage) {
         if (draftTranslationJob?.isActive == true) return
         draftTranslationJob = viewModelScope.launch(Dispatchers.IO) {
-            val result = translationEngine.translateDraft(englishDraft)
+            val result = translationEngine.translateDraft(englishDraft, language)
             _uiState.update { state ->
                 val currentDraft = state.liveDraft ?: return@update state
                 state.copy(
                     liveDraft = currentDraft.copy(
-                        tamilText = result.tamilText.ifBlank { currentDraft.tamilText },
-                        providerTag = result.providerTag
+                        translatedText = result.translatedText.ifBlank { currentDraft.translatedText },
+                        providerTag = result.providerTag,
+                        targetLanguage = language
                     )
                 )
             }
@@ -218,6 +340,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun translateCommittedLine(lineId: Long, englishText: String) {
+        val currentSettings = settings.value
         val prevContext = _uiState.value.committedLines
             .dropLast(1)
             .takeLast(2)
@@ -226,15 +349,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val result = translationEngine.translateFinal(
                 englishText = englishText,
-                settings = settings.value,
+                settings = currentSettings,
                 previousContext = prevContext
             )
             _uiState.update { state ->
                 val updated = state.committedLines.map { line ->
                     if (line.id == lineId) {
                         line.copy(
-                            tamilText = result.tamilText,
-                            providerTag = result.providerTag
+                            translatedText = result.translatedText,
+                            providerTag = result.providerTag,
+                            targetLanguage = currentSettings.targetLanguage
                         )
                     } else {
                         line
@@ -249,6 +373,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
             }
+        }
+    }
+
+    fun openBibleReference(reference: BibleReference) {
+        _uiState.update { it.copy(bibleSheetState = BibleSheetState.Loading(reference)) }
+        viewModelScope.launch {
+            runCatching {
+                bibleRepository.lookupReference(reference, settings.value)
+            }.onSuccess { result ->
+                _uiState.update { it.copy(bibleSheetState = BibleSheetState.Loaded(result)) }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        bibleSheetState = BibleSheetState.Error(
+                            reference,
+                            err.message ?: "Unable to load Bible verse"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeBibleSheet() {
+        _uiState.update { it.copy(bibleSheetState = BibleSheetState.Hidden) }
+    }
+
+    fun updateSongSearch(query: String) {
+        _uiState.update { it.copy(songSearchQuery = query) }
+        viewModelScope.launch {
+            val filtered = songsRepository.search(query)
+            _uiState.update { it.copy(songs = filtered) }
+        }
+    }
+
+    fun saveSong(song: SongEntry) {
+        viewModelScope.launch {
+            songsRepository.saveSong(song)
+            val updated = songsRepository.search(_uiState.value.songSearchQuery)
+            _uiState.update {
+                it.copy(songs = updated, bannerMessage = "Saved '${song.title}'")
+            }
+        }
+    }
+
+    fun deleteSong(songId: String) {
+        viewModelScope.launch {
+            songsRepository.deleteSong(songId)
+            val updated = songsRepository.search(_uiState.value.songSearchQuery)
+            _uiState.update { it.copy(songs = updated, bannerMessage = "Song removed") }
+        }
+    }
+
+    fun importSongsFromJson(jsonText: String) {
+        viewModelScope.launch {
+            runCatching { songsRepository.importFromJson(jsonText) }
+                .onSuccess { count ->
+                    val updated = songsRepository.search(_uiState.value.songSearchQuery)
+                    _uiState.update {
+                        it.copy(songs = updated, bannerMessage = "Imported $count song(s).")
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(bannerMessage = "Import failed: ${err.message}")
+                    }
+                }
+        }
+    }
+
+    fun syncSongsFromUrl(url: String) {
+        if (_uiState.value.isSyncingSongs) return
+        viewModelScope.launch {
+            preferences.updateSongsSyncUrl(url)
+            _uiState.update { it.copy(isSyncingSongs = true) }
+            runCatching { songsRepository.syncFromUrl(url) }
+                .onSuccess { count ->
+                    val updated = songsRepository.search(_uiState.value.songSearchQuery)
+                    _uiState.update {
+                        it.copy(
+                            isSyncingSongs = false,
+                            songs = updated,
+                            bannerMessage = "Synced $count song(s) from GitHub/URL."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSyncingSongs = false,
+                            bannerMessage = "Song sync failed: ${err.message}"
+                        )
+                    }
+                }
         }
     }
 
@@ -302,6 +520,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { preferences.updateTranslationMode(mode) }
     }
 
+    fun updateTargetLanguage(language: TargetLanguage) {
+        viewModelScope.launch {
+            preferences.updateTargetLanguage(language)
+            refreshPackStatusesFor(language)
+        }
+    }
+
+    fun updateThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { preferences.updateThemeMode(mode) }
+    }
+
+    fun updateAccentColor(accent: AccentColorOption) {
+        viewModelScope.launch { preferences.updateAccentColor(accent) }
+    }
+
     fun updateGeminiConfig(apiKey: String, model: String) {
         viewModelScope.launch { preferences.updateGeminiConfig(apiKey, model) }
     }
@@ -315,8 +548,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateTamilFontSize(sizeSp: Float) {
-        viewModelScope.launch { preferences.updateTamilFontSize(sizeSp) }
+    fun updateFontSize(sizeSp: Float) {
+        viewModelScope.launch { preferences.updateFontSize(sizeSp) }
     }
 
     fun updateKeepScreenOn(enabled: Boolean) {

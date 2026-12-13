@@ -1,7 +1,9 @@
 package com.livetranslate.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -10,8 +12,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -19,9 +19,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.livetranslate.app.ui.BibleVerseSheet
+import com.livetranslate.app.ui.CompanionBuddyScreen
 import com.livetranslate.app.ui.MainViewModel
 import com.livetranslate.app.ui.SettingsSheet
-import com.livetranslate.app.ui.TeleprompterScreen
+import com.livetranslate.app.ui.theme.LiveTranslateTheme
 
 class MainActivity : ComponentActivity() {
 
@@ -58,12 +60,30 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                TeleprompterScreen(
+            val songJsonPicker = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) {
+                    val jsonText = runCatching {
+                        contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    }.getOrNull()
+                    if (!jsonText.isNullOrBlank()) {
+                        viewModel.importSongsFromJson(jsonText)
+                    }
+                }
+            }
+
+            LiveTranslateTheme(
+                themeMode = settings.themeMode,
+                accentOption = settings.accentColor
+            ) {
+                CompanionBuddyScreen(
                     uiState = uiState,
                     settings = settings,
                     audioStatus = audioStatus,
                     isCapturing = isCapturing,
+                    onSelectTab = viewModel::selectTab,
+                    onSelectTargetLanguage = viewModel::updateTargetLanguage,
                     onToggleCapture = {
                         if (isCapturing) {
                             viewModel.stopListening()
@@ -97,25 +117,53 @@ class MainActivity : ComponentActivity() {
                     onCycleMode = viewModel::cycleTranslationMode,
                     onDownloadModels = viewModel::downloadOfflineModels,
                     onOpenSettings = { showSettings = true },
-                    onDismissBanner = viewModel::dismissBanner
+                    onDismissBanner = viewModel::dismissBanner,
+                    onBibleReferenceClick = viewModel::openBibleReference,
+                    onSongSearchChange = viewModel::updateSongSearch,
+                    onSaveSong = viewModel::saveSong,
+                    onDeleteSong = viewModel::deleteSong,
+                    onImportSongsClick = {
+                        songJsonPicker.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
+                    onSyncSongsUrl = viewModel::syncSongsFromUrl
+                )
+
+                BibleVerseSheet(
+                    state = uiState.bibleSheetState,
+                    isDownloadingPack = uiState.isDownloadingBible,
+                    fontSizeSp = settings.teleprompterFontSizeSp,
+                    onDownloadBiblePack = viewModel::downloadBiblePackForActiveLanguage,
+                    onDismiss = viewModel::closeBibleSheet
                 )
 
                 if (showSettings) {
                     SettingsSheet(
                         settings = settings,
                         asrModelState = uiState.asrModelState,
-                        isMlKitReady = uiState.isMlKitReady,
+                        isMlKitReadyForLang = uiState.isMlKitReadyForLang,
+                        isBibleReadyForLang = uiState.isBibleReadyForLang,
+                        isEnglishBibleReady = uiState.isEnglishBibleReady,
                         isDownloadingModels = uiState.isDownloadingModels,
+                        isDownloadingBible = uiState.isDownloadingBible,
                         onDismiss = { showSettings = false },
+                        onUpdateTargetLanguage = viewModel::updateTargetLanguage,
+                        onUpdateThemeMode = viewModel::updateThemeMode,
+                        onUpdateAccentColor = viewModel::updateAccentColor,
                         onUpdateMode = viewModel::updateTranslationMode,
                         onSaveGeminiConfig = { key, model ->
                             viewModel.updateGeminiConfig(key, model)
                             showSettings = false
                         },
                         onUpdateAudioPref = viewModel::updateAudioPreference,
-                        onUpdateFontSize = viewModel::updateTamilFontSize,
+                        onUpdateFontSize = viewModel::updateFontSize,
                         onUpdateKeepScreenOn = viewModel::updateKeepScreenOn,
-                        onDownloadModels = viewModel::downloadOfflineModels
+                        onDownloadModels = viewModel::downloadOfflineModels,
+                        onDownloadBiblePack = viewModel::downloadBiblePackForActiveLanguage,
+                        onOpenUrl = { url ->
+                            runCatching {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }
+                        }
                     )
                 }
             }
